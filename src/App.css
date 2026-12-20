@@ -1025,6 +1025,121 @@ textarea:focus-visible {
   font-weight: 650;
 }
 
+.markdown-answer h3.breakdown-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.breakdown-heading-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.breakdown-feedback-wrap {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.breakdown-feedback {
+  flex: 0 0 auto;
+  min-height: 24px;
+  padding: 0 7px;
+  border: 1px solid hsl(var(--border) / 0.75);
+  border-radius: var(--radius-pill);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: hsl(var(--background) / 0.72);
+  color: hsl(var(--muted-foreground));
+  font-size: 10.5px;
+  font-weight: 580;
+  opacity: 0.55;
+  transition: opacity 140ms ease, background-color 140ms ease, color 140ms ease,
+    border-color 140ms ease;
+}
+
+.breakdown-heading:hover .breakdown-feedback,
+.breakdown-heading:focus-within .breakdown-feedback,
+.breakdown-feedback.is-selected,
+.breakdown-feedback.is-pending {
+  opacity: 1;
+}
+
+.breakdown-feedback:hover:not(:disabled),
+.breakdown-feedback:focus-visible {
+  border-color: hsl(var(--foreground) / 0.25);
+  background: var(--control-hover-fill);
+  color: hsl(var(--foreground));
+  outline: none;
+}
+
+.breakdown-feedback.is-selected {
+  border-color: hsl(var(--primary) / 0.28);
+  color: hsl(var(--primary));
+}
+
+.breakdown-feedback.is-pending {
+  cursor: wait;
+}
+
+.breakdown-feedback-menu {
+  position: absolute;
+  z-index: 8;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 178px;
+  padding: 4px;
+  border: 1px solid hsl(var(--border) / 0.9);
+  border-radius: var(--radius-floating);
+  background: hsl(var(--popover) / 0.96);
+  box-shadow: 0 10px 26px hsl(240 20% 10% / 0.16);
+  animation: surface-enter 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.breakdown-feedback-menu.is-upward {
+  top: auto;
+  bottom: calc(100% + 6px);
+  animation-name: surface-enter-up;
+}
+
+.breakdown-feedback-option {
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: var(--radius-control);
+  display: grid;
+  gap: 1px;
+  text-align: left;
+  background: transparent;
+  color: hsl(var(--popover-foreground));
+}
+
+.breakdown-feedback-option:hover,
+.breakdown-feedback-option:focus-visible,
+.breakdown-feedback-option.is-current {
+  background: var(--control-hover-fill);
+  outline: none;
+}
+
+.breakdown-feedback-option-label {
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.breakdown-feedback-option small {
+  color: hsl(var(--muted-foreground));
+  font-size: 10px;
+  font-weight: 450;
+}
+
+@media (hover: none) {
+  .breakdown-feedback {
+    opacity: 0.72;
+  }
+}
+
 .markdown-answer h4 {
   margin: 0.9em 0 0.3em;
   font-size: 0.92em;
@@ -2261,6 +2376,17 @@ textarea:focus-visible {
   from {
     opacity: 0;
     transform: translateY(3px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes surface-enter-up {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.985);
   }
   to {
     opacity: 1;

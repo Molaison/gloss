@@ -7,10 +7,18 @@ use crate::{
         infer_default_action,
     },
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const MAX_CACHED_SESSIONS: usize = 24;
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LearningFeedback {
+    Learned,
+    Known,
+    Practice,
+}
 
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -174,6 +182,25 @@ pub async fn mark_got_it(
     state: State<'_, AppState>,
     selected_text: String,
 ) -> Result<(), String> {
+    record_learning_feedback(app, state, selected_text, LearningFeedback::Learned).await
+}
+
+#[tauri::command]
+pub async fn mark_learning_feedback(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    selected_text: String,
+    feedback: LearningFeedback,
+) -> Result<(), String> {
+    record_learning_feedback(app, state, selected_text, feedback).await
+}
+
+async fn record_learning_feedback(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    selected_text: String,
+    feedback: LearningFeedback,
+) -> Result<(), String> {
     let session_id = active_session_id(&state)?;
     ensure_session_cached(&state, &session_id).await?;
     let (view, persisted) = {
@@ -181,7 +208,11 @@ pub async fn mark_got_it(
         let session = sessions
             .get_mut(&session_id)
             .ok_or_else(|| "The Gloss session is unavailable.".to_owned())?;
-        session.add_got_it(selected_text)?;
+        match feedback {
+            LearningFeedback::Learned => session.add_got_it(selected_text)?,
+            LearningFeedback::Known => session.add_already_knew(selected_text)?,
+            LearningFeedback::Practice => session.add_needs_practice(selected_text)?,
+        };
         (session.view(), session.clone())
     };
     persist_session_async(&state, persisted).await?;
@@ -298,6 +329,10 @@ pub async fn delete_history(state: State<'_, AppState>, session_id: String) -> R
 async fn begin_turn(app: AppHandle, session_id: String, turn_id: String) -> Result<(), String> {
     let state = app.state::<AppState>();
     let data_dir = state.data_dir()?;
+    // A completed turn may have just crossed the 50-round profile checkpoint.
+    // Wait for the background profile update before constructing the next prompt,
+    // so the next Breakdown sees the newest learner calibration.
+    let _profile_guard = state.profile_lock.lock().await;
     let profile_dir = data_dir.clone();
     let learner_profile =
         tauri::async_runtime::spawn_blocking(move || profile::read_for_prompt_in(&profile_dir))
@@ -370,14 +405,7 @@ async fn begin_turn(app: AppHandle, session_id: String, turn_id: String) -> Resu
                 .await;
                 match result {
                     Ok(session) => {
-                        let user_turns = session
-                            .messages
-                            .iter()
-                            .filter(|message| message.role == MessageRole::User)
-                            .count();
-                        if user_turns >= 2 {
-                            profile::queue_update(task_app.clone(), session.clone());
-                        }
+                        profile::queue_update(task_app.clone(), session.clone());
                         let _ = task_app.emit(
                             "agent-event",
                             AgentEvent::Completed {

@@ -270,6 +270,7 @@ pub fn run() {
             agent::request_breakdown,
             agent::explain_selection,
             agent::mark_got_it,
+            agent::mark_learning_feedback,
             agent::retry_turn,
             agent::cancel_stream,
             agent::get_active_session,

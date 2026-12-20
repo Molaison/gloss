@@ -135,6 +135,8 @@ pub enum MessageRole {
 pub enum MessageIntent {
     ExplainSelection,
     GotIt,
+    AlreadyKnew,
+    NeedsPractice,
     Breakdown,
 }
 
@@ -282,6 +284,14 @@ impl ConversationSession {
         self.add_user_turn(content, Some(MessageIntent::GotIt))
     }
 
+    pub fn add_already_knew(&mut self, content: String) -> Result<String, String> {
+        self.add_user_turn(content, Some(MessageIntent::AlreadyKnew))
+    }
+
+    pub fn add_needs_practice(&mut self, content: String) -> Result<String, String> {
+        self.add_user_turn(content, Some(MessageIntent::NeedsPractice))
+    }
+
     pub fn add_breakdown(&mut self) -> Result<String, String> {
         self.add_user_turn("Breakdown".to_owned(), Some(MessageIntent::Breakdown))
     }
@@ -321,7 +331,15 @@ impl ConversationSession {
             .iter()
             .rev()
             .find(|message| {
-                message.role == MessageRole::User && message.intent != Some(MessageIntent::GotIt)
+                message.role == MessageRole::User
+                    && !matches!(
+                        message.intent,
+                        Some(
+                            MessageIntent::GotIt
+                                | MessageIntent::AlreadyKnew
+                                | MessageIntent::NeedsPractice
+                        )
+                    )
             })?
             .turn_id
             .clone();
@@ -355,8 +373,14 @@ impl ConversationSession {
                             Some(MessageIntent::GotIt) => {
                                 prompts::got_it_context(data_dir, &message.content)?
                             }
+                            Some(MessageIntent::AlreadyKnew) => {
+                                prompts::already_knew_context(data_dir, &message.content)?
+                            }
+                            Some(MessageIntent::NeedsPractice) => {
+                                prompts::needs_practice_context(data_dir, &message.content)?
+                            }
                             Some(MessageIntent::Breakdown) => {
-                                prompts::breakdown_context(data_dir)?
+                                prompts::breakdown_context(data_dir, learner_profile)?
                             }
                             None if index == 0 => {
                                 self.metadata.action.runtime_context(data_dir, &self.metadata.selected_text)?

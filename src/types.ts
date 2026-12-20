@@ -4,6 +4,7 @@ export type Mode = "toolbar" | "card" | "history" | "settings" | "profile" | "si
 export type Theme = "system" | "light" | "dark";
 export type CefrLevel = "A1" | "A2" | "B1" | "B2" | "C1" | "C2" | "insufficient_evidence";
 export type ProfileDimensionName = "reading" | "vocabulary" | "grammar" | "pragmatics";
+export type LearningFeedback = "learned" | "known" | "practice";
 
 export type Selection = {
   text: string;
@@ -23,7 +24,7 @@ export type Message = {
   role: "user" | "assistant";
   content: string;
   timestamp: string;
-  intent?: "explain_selection" | "got_it" | "breakdown";
+  intent?: "explain_selection" | "got_it" | "already_knew" | "needs_practice" | "breakdown";
   attemptId?: string;
 };
 
@@ -95,6 +96,9 @@ export type LearnerProfile = {
   framework: "CEFR";
   updatedAt: string;
   conversationsObserved: number;
+  eligibleTurnCount?: number;
+  analysisEpoch?: number;
+  nextAnalysisIn?: number;
   overall: ProfileEstimate;
   dimensions: ProfileDimension[];
   recentObservations: ProfileObservation[];

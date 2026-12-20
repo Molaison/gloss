@@ -24,6 +24,7 @@ import {
   type AgentEvent,
   type AuthStatus,
   type LearnerProfile,
+  type LearningFeedback,
   type Mode,
   type ModelCatalogSnapshot,
   type OverlayState,
@@ -637,9 +638,37 @@ function App() {
     async (selectedText: string) => {
       if (busy) return;
       setError(null);
+      if (!isTauri) {
+        showToast("Saved to profile");
+        return;
+      }
       try {
         await invoke("mark_got_it", { selectedText });
         showToast("Saved to profile");
+      } catch (cause) {
+        setError(errorMessage(cause));
+        throw cause;
+      }
+    },
+    [busy, showToast],
+  );
+
+  const markLearningFeedback = useCallback(
+    async (selectedText: string, feedback: LearningFeedback) => {
+      if (busy) return;
+      setError(null);
+      const labels: Record<LearningFeedback, string> = {
+        learned: "Saved as newly learned",
+        known: "Saved as already known",
+        practice: "Saved for practice",
+      };
+      if (!isTauri) {
+        showToast(labels[feedback]);
+        return;
+      }
+      try {
+        await invoke("mark_learning_feedback", { selectedText, feedback });
+        showToast(labels[feedback]);
       } catch (cause) {
         setError(errorMessage(cause));
         throw cause;
@@ -832,6 +861,7 @@ function App() {
               onBreakdown={requestBreakdown}
               onExplainSelection={explainSelection}
               onGotIt={markGotIt}
+              onLearningFeedback={markLearningFeedback}
               onRetry={retry}
               onEditSource={editSource}
               onCopyFeedback={showToast}

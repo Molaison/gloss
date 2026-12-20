@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use std::{fs, path::Path};
 use tauri::{AppHandle, Manager, State};
 
-const PROFILE_VERSION: u32 = 2;
+const PROFILE_VERSION: u32 = 3;
+const PROFILE_BATCH_SIZE: usize = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +26,14 @@ struct LearnerProfile {
     observed_session_ids: Vec<String>,
     #[serde(default)]
     processed_turn_ids: Vec<String>,
+    #[serde(default)]
+    eligible_turn_count: u64,
+    #[serde(default)]
+    analysis_epoch: u64,
+    #[serde(default)]
+    counted_turn_ids: Vec<String>,
+    #[serde(default)]
+    pending_evidence: Vec<ProfileEvidence>,
 }
 
 impl Default for LearnerProfile {
@@ -42,8 +51,23 @@ impl Default for LearnerProfile {
             observations: Vec::new(),
             observed_session_ids: Vec::new(),
             processed_turn_ids: Vec::new(),
+            eligible_turn_count: 0,
+            analysis_epoch: 0,
+            counted_turn_ids: Vec::new(),
+            pending_evidence: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfileEvidence {
+    selected_text: String,
+    user_content: String,
+    assistant_content: String,
+    intent: Option<MessageIntent>,
+    #[serde(default)]
+    feedback_signals: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,18 +153,6 @@ pub fn queue_update(app: AppHandle, session: SessionView) {
 }
 
 pub async fn update_now(app: AppHandle, session: SessionView) -> Result<(), String> {
-    let user_messages = session
-        .messages
-        .iter()
-        .filter(|message| message.role == MessageRole::User)
-        .collect::<Vec<_>>();
-    if user_messages.len() < 2 {
-        return Ok(());
-    }
-    let Some(latest_turn_id) = user_messages.last().map(|message| message.turn_id.clone()) else {
-        return Ok(());
-    };
-
     let state = app.state::<AppState>();
     let _guard = state.profile_lock.lock().await;
     let data_dir = state.data_dir()?;
@@ -149,15 +161,49 @@ pub async fn update_now(app: AppHandle, session: SessionView) -> Result<(), Stri
         tauri::async_runtime::spawn_blocking(move || load_or_default_in(&load_dir))
             .await
             .map_err(|error| format!("Could not read the learner profile: {error}"))??;
-    if profile.processed_turn_ids.contains(&latest_turn_id) {
+    if let Some(signal) = latest_feedback_signal(&session) {
+        if let Some(evidence) = profile
+            .pending_evidence
+            .iter_mut()
+            .rev()
+            .find(|evidence| evidence.selected_text == session.selected_text)
+        {
+            evidence.feedback_signals.push(signal);
+            save_in(&data_dir, &profile)?;
+        }
         return Ok(());
     }
+    let Some((latest_turn_id, evidence)) = latest_profile_evidence(&session) else {
+        return Ok(());
+    };
+    if !profile.counted_turn_ids.contains(&latest_turn_id) {
+        profile.counted_turn_ids.push(latest_turn_id.clone());
+        profile.eligible_turn_count = profile.eligible_turn_count.saturating_add(1);
+        profile.pending_evidence.push(evidence);
+        if profile.counted_turn_ids.len() > 1_000 {
+            let drain = profile.counted_turn_ids.len() - 1_000;
+            profile.counted_turn_ids.drain(..drain);
+        }
+    }
+    if profile.pending_evidence.len() < PROFILE_BATCH_SIZE {
+        save_in(&data_dir, &profile)?;
+        return Ok(());
+    }
+    // Persist the claimed batch before the network call. If the model call fails or
+    // the app exits, the same 50-round batch remains available for a later retry.
+    save_in(&data_dir, &profile)?;
+
     let resolved_model = models::resolve_active_model(&state);
     let req_dir = data_dir.clone();
     let req_profile = profile.clone();
-    let req_session = session.clone();
+    let req_evidence = profile
+        .pending_evidence
+        .iter()
+        .take(PROFILE_BATCH_SIZE)
+        .cloned()
+        .collect::<Vec<_>>();
     let request = tauri::async_runtime::spawn_blocking(move || {
-        profile_request(&req_dir, &req_profile, &req_session, &resolved_model)
+        profile_request(&req_dir, &req_profile, &req_evidence, &resolved_model)
     })
     .await
     .map_err(|error| format!("Could not prepare learner profile update: {error}"))??;
@@ -173,6 +219,8 @@ pub async fn update_now(app: AppHandle, session: SessionView) -> Result<(), Stri
     .map_err(|failure| failure.message)?;
     let patch = serde_json::from_str::<ProfilePatch>(&response.text)
         .map_err(|error| format!("Could not read the learner profile update: {error}"))?;
+    profile.pending_evidence.drain(..PROFILE_BATCH_SIZE);
+    profile.analysis_epoch = profile.analysis_epoch.saturating_add(1);
     apply_patch(&mut profile, patch, &session.session_id, &latest_turn_id);
     tauri::async_runtime::spawn_blocking(move || save_in(&data_dir, &profile))
         .await
@@ -190,6 +238,63 @@ pub fn read_for_prompt_in(data_dir: &Path) -> Result<Option<String>, String> {
         .map_err(|error| format!("Could not encode the learner profile: {error}"))
 }
 
+fn latest_profile_evidence(session: &SessionView) -> Option<(String, ProfileEvidence)> {
+    session
+        .messages
+        .iter()
+        .rev()
+        .find(|message| {
+            message.role == MessageRole::User
+                && !matches!(
+                    message.intent,
+                    Some(
+                        MessageIntent::Breakdown
+                            | MessageIntent::GotIt
+                            | MessageIntent::AlreadyKnew
+                            | MessageIntent::NeedsPractice
+                    )
+                )
+        })
+        .map(|message| {
+            let assistant_content = session
+                .messages
+                .iter()
+                .find(|candidate| {
+                    candidate.role == MessageRole::Assistant
+                        && candidate.turn_id == message.turn_id
+                })
+                .map(|candidate| candidate.content.clone())
+                .unwrap_or_default();
+            (
+                message.turn_id.clone(),
+                ProfileEvidence {
+                    selected_text: session.selected_text.clone(),
+                    user_content: message.content.clone(),
+                    assistant_content,
+                    intent: message.intent,
+                    feedback_signals: Vec::new(),
+                },
+            )
+        })
+}
+
+fn latest_feedback_signal(session: &SessionView) -> Option<String> {
+    let message = session
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == MessageRole::User)?;
+    if !matches!(
+        message.intent,
+        Some(
+            MessageIntent::GotIt | MessageIntent::AlreadyKnew | MessageIntent::NeedsPractice
+        )
+    ) {
+        return None;
+    }
+    Some(format!("{:?}: {}", message.intent, message.content))
+}
+
 #[tauri::command]
 pub async fn get_learner_profile(state: State<'_, AppState>) -> Result<Value, String> {
     let data_dir = state.data_dir()?;
@@ -202,10 +307,23 @@ pub async fn get_learner_profile(state: State<'_, AppState>) -> Result<Value, St
 }
 
 fn public_profile(profile: &LearnerProfile) -> Value {
+    let next_analysis_in = if profile.eligible_turn_count == 0 {
+        PROFILE_BATCH_SIZE as u64
+    } else {
+        let remainder = profile.eligible_turn_count % PROFILE_BATCH_SIZE as u64;
+        if remainder == 0 {
+            0
+        } else {
+            PROFILE_BATCH_SIZE as u64 - remainder
+        }
+    };
     json!({
         "framework": "CEFR",
         "updatedAt": profile.updated_at,
         "conversationsObserved": profile.conversations_observed,
+        "eligibleTurnCount": profile.eligible_turn_count,
+        "analysisEpoch": profile.analysis_epoch,
+        "nextAnalysisIn": next_analysis_in,
         "overall": profile.overall,
         "dimensions": profile.dimensions,
         "recentObservations": profile.observations.iter().take(24).collect::<Vec<_>>(),
@@ -239,28 +357,30 @@ fn save_in(data_dir: &Path, profile: &LearnerProfile) -> Result<(), String> {
 fn profile_request(
     data_dir: &Path,
     profile: &LearnerProfile,
-    session: &SessionView,
+    evidence: &[ProfileEvidence],
     resolved_model: &ResolvedModelSpec,
 ) -> Result<Value, String> {
-    // Keep the initial assistant explanation for grounding; only skip index 0 (the raw selected text
-    // already provided in readingContext.selectedText).
-    let evidence_conversation = session
-        .messages
+    let reading_context = evidence
         .iter()
-        .enumerate()
-        .filter(|(index, _)| *index > 0)
-        .map(|(_, message)| {
-            let content = match message.intent {
-                Some(MessageIntent::GotIt) => prompts::got_it_context(data_dir, &message.content)?,
-                _ => message.content.clone(),
-            };
-            Ok(json!({
-                "role": message.role,
-                "content": content,
-                "intent": message.intent,
-            }))
+        .map(|item| item.selected_text.clone())
+        .collect::<Vec<_>>();
+    let evidence_conversation = evidence
+        .iter()
+        .flat_map(|item| {
+            [
+                json!({
+                    "role": "user",
+                    "content": item.user_content,
+                    "intent": item.intent,
+                }),
+                json!({
+                    "role": "assistant",
+                    "content": item.assistant_content,
+                    "feedbackSignals": item.feedback_signals,
+                }),
+            ]
         })
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<Vec<_>>();
     let context = json!({
         "currentProfile": {
             "overall": profile.overall,
@@ -268,7 +388,7 @@ fn profile_request(
             "recentObservations": profile.observations.iter().take(24).collect::<Vec<_>>(),
         },
         "readingContext": {
-            "selectedText": session.selected_text,
+            "selectedTexts": reading_context,
         },
         "evidenceConversation": evidence_conversation,
     });
@@ -292,7 +412,7 @@ fn profile_request(
                 "schema": profile_patch_schema()
             }
         },
-        "prompt_cache_key": "gloss:cefr-learner-profile:v5"
+        "prompt_cache_key": "gloss:cefr-learner-profile:v6"
     }))
 }
 

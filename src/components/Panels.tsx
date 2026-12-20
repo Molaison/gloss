@@ -300,7 +300,7 @@ export const ProfilePanel = memo(function ProfilePanel({
       </div>
     );
   }
-  if (!value || value.conversationsObserved === 0) {
+  if (!value || (value.conversationsObserved === 0 && (value.eligibleTurnCount ?? 0) === 0)) {
     return (
       <div className="panel-scroll profile-panel">
         <div className="empty-state">
@@ -334,6 +334,14 @@ export const ProfilePanel = memo(function ProfilePanel({
         <div className="profile-meta">
           <span>{confidenceLabel(value.overall.confidence)}</span>
           <span>{conversationLabel(value.conversationsObserved)}</span>
+          {(value.eligibleTurnCount ?? 0) > 0 && (
+            <span>
+              {value.eligibleTurnCount} learning rounds · {" "}
+              {(value.nextAnalysisIn ?? 0) === 0
+                ? "analysis ready"
+                : `${value.nextAnalysisIn} until next analysis`}
+            </span>
+          )}
           <span>Updated {formatProfileDate(value.updatedAt)}</span>
         </div>
       </section>

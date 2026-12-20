@@ -29,6 +29,7 @@ import {
   QUICK_CHIPS,
   isTauri,
   type Action,
+  type LearningFeedback,
   type Message,
   type Selection,
   type Session,
@@ -62,6 +63,7 @@ type ResultProps = {
   onBreakdown: () => void;
   onExplainSelection: (selectedText: string) => void;
   onGotIt: (selectedText: string) => Promise<void>;
+  onLearningFeedback: (selectedText: string, feedback: LearningFeedback) => Promise<void>;
   onRetry: () => void;
   onEditSource: (nextText: string) => void;
   onCopyFeedback: (message: string) => void;
@@ -85,6 +87,7 @@ export const ResultPanel = memo(function ResultPanel({
   onBreakdown,
   onExplainSelection,
   onGotIt,
+  onLearningFeedback,
   onRetry,
   onEditSource,
   onCopyFeedback,
@@ -111,6 +114,10 @@ export const ResultPanel = memo(function ResultPanel({
   const [speaking, setSpeaking] = useState(false);
   const [composerOpen, setComposerOpen] = useState(false);
   const [sourceOpen, setSourceOpen] = useState(false);
+  const [feedbackExpressions, setFeedbackExpressions] = useState<Map<string, LearningFeedback>>(
+    () => new Map(),
+  );
+  const [pendingExpressions, setPendingExpressions] = useState<Set<string>>(() => new Set());
   const [fadeEdges, setFadeEdges] = useState<{ top: boolean; bottom: boolean }>({
     top: false,
     bottom: false,
@@ -123,7 +130,13 @@ export const ResultPanel = memo(function ResultPanel({
 
   const messages = useMemo(
     () =>
-      session?.messages.filter((message, index) => index > 0 && message.intent !== "got_it") ?? [],
+      session?.messages.filter(
+        (message, index) =>
+          index > 0 &&
+          message.intent !== "got_it" &&
+          message.intent !== "already_knew" &&
+          message.intent !== "needs_practice",
+      ) ?? [],
     [session],
   );
 
@@ -171,6 +184,24 @@ export const ResultPanel = memo(function ResultPanel({
     setSpeaking(false);
     setSourceOpen(false);
     setComposerOpen(false);
+    setFeedbackExpressions(
+      new Map(
+        (session?.messages ?? [])
+          .filter((message) => message.content.trim())
+          .flatMap((message) => {
+            const feedback =
+              message.intent === "got_it"
+                ? "learned"
+                : message.intent === "already_knew"
+                  ? "known"
+                  : message.intent === "needs_practice"
+                    ? "practice"
+                    : null;
+            return feedback ? [[message.content.trim(), feedback] as const] : [];
+          }),
+      ),
+    );
+    setPendingExpressions(new Set());
     lastReportedHeight.current = 0;
     lastStreamResizeAt.current = 0;
   }, [session?.sessionId]);
@@ -396,7 +427,6 @@ export const ResultPanel = memo(function ResultPanel({
         event.key.toLowerCase() === "d" &&
         currentAction === "understand" &&
         hasAnswer &&
-        !hasBreakdown &&
         !busy
       ) {
         event.preventDefault();
@@ -549,12 +579,49 @@ export const ResultPanel = memo(function ResultPanel({
     processingHighlights.current?.add(range);
     try {
       await onGotIt(selectedText);
+      setFeedbackExpressions((current) => {
+        const next = new Map(current);
+        next.set(selectedText.trim(), "learned");
+        return next;
+      });
       processingHighlights.current?.delete(range);
       completedHighlights.current?.add(range);
     } catch {
       processingHighlights.current?.delete(range);
     }
   }
+
+  const markBreakdownExpressionFeedback = useCallback(
+    async (expression: string, feedback: LearningFeedback) => {
+      const clean = expression.trim();
+      if (
+        !clean ||
+        feedbackExpressions.get(clean) === feedback ||
+        pendingExpressions.has(clean) ||
+        busy
+      )
+        return;
+      setPendingExpressions((current) => new Set(current).add(clean));
+      try {
+        await onLearningFeedback(clean, feedback);
+        setFeedbackExpressions((current) => {
+          const next = new Map(current);
+          next.set(clean, feedback);
+          return next;
+        });
+      } catch {
+        // onLearningFeedback reports the failure through the parent error state. Restore the
+        // action so the learner can retry without leaving a false saved state.
+      } finally {
+        setPendingExpressions((current) => {
+          const next = new Set(current);
+          next.delete(clean);
+          return next;
+        });
+      }
+    },
+    [busy, feedbackExpressions, onLearningFeedback, pendingExpressions],
+  );
 
   function toggleSpeakAnswer() {
     if (speaking) {
@@ -569,6 +636,13 @@ export const ResultPanel = memo(function ResultPanel({
       setSpeaking(false);
     }
   }
+
+  const handleBreakdownFeedback = useCallback(
+    (expression: string, feedback: LearningFeedback) => {
+      void markBreakdownExpressionFeedback(expression, feedback);
+    },
+    [markBreakdownExpressionFeedback],
+  );
 
   const chips = QUICK_CHIPS[currentAction];
   const showFooter = hasAnswer || Boolean(error);
@@ -600,9 +674,19 @@ export const ResultPanel = memo(function ResultPanel({
             {messages.map((message, index) =>
               message.role === "user" ? (
                 <UserMessage key={`m-${index}`} message={message} />
-              ) : (
-                <MarkdownAnswer key={`m-${index}`} content={message.content} />
-              ),
+              ) : (() => {
+                const isBreakdownAnswer = messages[index - 1]?.intent === "breakdown";
+                return (
+                  <MarkdownAnswer
+                    key={`m-${index}`}
+                    content={message.content}
+                    interactiveHeadings={isBreakdownAnswer}
+                    feedbackHeadings={feedbackExpressions}
+                    pendingHeadings={pendingExpressions}
+                    onFeedback={isBreakdownAnswer ? handleBreakdownFeedback : undefined}
+                  />
+                );
+              })(),
             )}
             {streamText && (
               <MarkdownAnswer key={`m-${messages.length}`} content={streamText} streaming />
@@ -649,7 +733,7 @@ export const ResultPanel = memo(function ResultPanel({
             type="button"
             onClick={markReadingSelectionGotIt}
           >
-            <Check size={13.5} aria-hidden="true" /> Got it
+            <Check size={13.5} aria-hidden="true" /> Learned
           </button>
           <button
             className="selection-action glass-item"
@@ -744,15 +828,15 @@ export const ResultPanel = memo(function ResultPanel({
                 </button>
               )}
 
-              {currentAction === "understand" && hasAnswer && !hasBreakdown && !busy && !error && (
+              {currentAction === "understand" && hasAnswer && !busy && !error && (
                 <button
                   type="button"
                   className="action-chip-btn quiet-control"
-                  title="Key expressions & nuance (D)"
+                  title={hasBreakdown ? "Generate another breakdown (D)" : "Key expressions & nuance (D)"}
                   onClick={onBreakdown}
                 >
                   <Sparkles size={12.5} />
-                  <span>Breakdown</span>
+                  <span>{hasBreakdown ? "Breakdown again" : "Breakdown"}</span>
                 </button>
               )}
             </div>
